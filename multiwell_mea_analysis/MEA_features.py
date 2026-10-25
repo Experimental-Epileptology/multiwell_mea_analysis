@@ -4,7 +4,7 @@ import re
 
 import numpy as np
 import pandas as pd
-from .ephys_proc import pop_burst_detection
+from .ephys_proc import pop_burst_detection, electrode_bursts
 
 na = np.array
 
@@ -429,13 +429,60 @@ def get_new_bursts(st, gid, burst_params=None):
     )
 
 
+# MI_bursts-relevant subset of DEFAULT_BURST_PARAMS/burst_params - the only
+# keys electrode_bursts (and therefore electrode_burst_features) takes;
+# onset_threshold/min_active_electrodes/mad_multiplier only apply to the
+# network-level (population) burst detection.
+_MI_BURST_KEYS = ('maxISIstart', 'maxISIb', 'minBdur', 'minIBI', 'minSburst')
+
+
+def electrode_burst_features(st, gid, burst_params=None):
+    """Per-electrode IBI/BD from this package's own MI_bursts detector
+    (ephys_proc.electrode_bursts), averaged across electrodes - the
+    "(custom)" counterpart to burst_features' MCS-derived per-channel
+    IBI/BD/CV_IBI/CV_BD.
+
+    st: spike times in seconds. gid: matching electrode ids.
+    burst_params: optional dict of get_pop_bursts kwargs; only the
+    MI_bursts-relevant keys (_MI_BURST_KEYS) are used. Defaults to
+    DEFAULT_BURST_PARAMS when not given.
+    """
+    params = DEFAULT_BURST_PARAMS if burst_params is None else burst_params
+    mi_kwargs = {k: params[k] for k in _MI_BURST_KEYS}
+
+    st_ms = np.asarray(st).ravel() * 1000
+    gid_flat = np.asarray(gid).ravel()
+
+    mibis, cv_ibis, mbds, cv_bds = [], [], [], []
+    for bursts in electrode_bursts(st_ms, gid_flat, **mi_kwargs).values():
+        if len(bursts) <= 10:
+            continue
+        bursts = na(bursts, dtype=float)
+        starts = bursts[:, 0]
+        durations = (bursts[:, 1] - bursts[:, 0]) / 1000.0  # ms -> s
+        ibis = np.diff(starts) / 1000.0  # ms -> s
+
+        mibis.append(np.mean(ibis))
+        cv_ibis.append(np.std(ibis) / np.mean(ibis))
+        mbds.append(np.mean(durations))
+        cv_bds.append(np.std(durations) / np.mean(durations))
+
+    return (
+        np.nanmean(mibis) if mibis else np.nan,
+        np.nanmean(cv_ibis) if cv_ibis else np.nan,
+        np.nanmean(mbds) if mbds else np.nan,
+        np.nanmean(cv_bds) if cv_bds else np.nan,
+    )
+
+
 def get_features(well_name, spikes, bursts, netbursts, burst_params=None):
     """ Collect features for a well.
 
     burst_params: optional dict of get_pop_bursts kwargs (maxISIstart,
     maxISIb, minBdur, minIBI, minSburst, onset_threshold,
     min_active_electrodes, mad_multiplier) used for the "(custom)"
-    network-burst features. Defaults to DEFAULT_BURST_PARAMS when not given.
+    per-electrode and network-burst features. Defaults to
+    DEFAULT_BURST_PARAMS when not given.
     """
     spikes_well = spikes[spikes['Well Label'] == well_name]
     bursts_well = bursts[bursts['Well Label'] == well_name]
@@ -448,10 +495,12 @@ def get_features(well_name, spikes, bursts, netbursts, burst_params=None):
         mibis, cv_ibis, burst_rates, mbd, cv_bds, avg_rate_in_burst = burst_features(bursts_well, T)
         netmibi, netcvIBI, net_burst_rate, net_mbd, net_cvbs, in_burst_spikes, in_net_burst_rate, n_bursts, total_burst_time, smbr = netburst_features(netbursts_well, T)
         mean_ibi_new, cv_ibi_new, mean_burst_duration_new, cv_burst_duration_new = get_new_bursts(st, gid, burst_params=burst_params)
+        mibi_elec, cv_ibi_elec, mbd_elec, cv_bd_elec = electrode_burst_features(st, gid, burst_params=burst_params)
         random_spikes = ((np.sum(spike_counts) - in_burst_spikes) / np.sum(spike_counts)) * 100
         feats = [mean_isi, cv_isi, frN,
                  mibis, cv_ibis, burst_rates,
                  mbd, cv_bds, avg_rate_in_burst,
+                 mibi_elec, cv_ibi_elec, mbd_elec, cv_bd_elec,
                  netmibi,
                  netcvIBI, net_burst_rate, net_mbd,
                  net_cvbs, mean_ibi_new, cv_ibi_new,
@@ -520,6 +569,52 @@ def process_recording_file(main_path, layouts_path, diff, week, file, burst_para
         results.append((id_, row))
 
     return results, None
+
+
+def process_recording_file_from_meta(main_path, diff, subdir, file, meta_subset, burst_params=None):
+    """Process one recording file into per-well features for exactly the
+    wells a metadata table says belong to it - no filename parsing, no
+    layout lookup, and no merge needed afterward, since the correspondence
+    between metadata rows and ephys data is established up front by
+    `meta_subset` itself (one row per well - e.g. the (diff, recording_name)
+    group of a larger per-well metadata table, such as the plate-entry
+    app's per-plate CSVs) rather than matched after the fact. `meta_subset`
+    already carries every label (cell line, treatment, dose, ...) for each
+    of its wells, so each output row is simply that meta row's own values
+    with the computed features appended.
+
+    This is the unit of parallelism for building the features table - each
+    file is independent, so it can run inside a ProcessPoolExecutor worker.
+    Must stay a plain module-level function (not a notebook closure) so it
+    can be pickled and sent to worker processes.
+
+    burst_params: optional dict of get_pop_bursts kwargs, forwarded to
+    get_features for every well - see get_features/DEFAULT_BURST_PARAMS.
+
+    Returns:
+        (rows, missing_wells): rows is a list of
+        [file_path, *meta_subset's own columns, *features] lists (features
+        in the order of feature_names), one per well that was both listed
+        in meta_subset and actually present in the recording's own spikes
+        CSV; missing_wells is the list of wells meta_subset expected but
+        the spikes CSV didn't have (e.g. a dead well, or a recording that
+        covers fewer wells than meta describes).
+    """
+    file_path = os.path.join(main_path, diff, subdir, file)
+    spikes, bursts, netbursts = read_ephys(file_path)
+    available_wells = set(spikes['Well Label'].unique())
+
+    rows = []
+    missing_wells = []
+    for meta_row in meta_subset.itertuples(index=False):
+        well = meta_row.well
+        if well not in available_wells:
+            missing_wells.append(well)
+            continue
+        features = get_features(well, spikes, bursts, netbursts, burst_params=burst_params)
+        rows.append([file_path, *meta_row, *features])
+
+    return rows, missing_wells
 
 
 def convert_date_yyyymmdd_to_ddmmyy(date_str):
@@ -951,11 +1046,13 @@ def process_plate_layout_recording_file(main_path, layouts_path, diff, subdir, f
 # Features suffixed "(MCS)" come straight from the Multi Channel Systems
 # bursts.csv/networkbursts.csv exports (burst_features/netburst_features);
 # features suffixed "(custom)" come from this package's own from-scratch
-# population burst detector (get_new_bursts -> get_pop_bursts ->
-# pop_burst_detection in ephys_proc.py) instead of MCS's native detection.
+# MI_bursts/pop_burst_detection detector instead of MCS's native detection -
+# per-electrode via electrode_burst_features, network-level via
+# get_new_bursts -> get_pop_bursts -> pop_burst_detection.
 feature_names = ['ISI [s]', 'CV_ISI', 'FR [Hz]',
                  'IBI (MCS) [s]', 'CV_IBI (MCS)', 'Burst_Rate (MCS) [Hz]',
                  'BD (MCS) [s]', 'CV_BD (MCS)', 'In-burst_Rate (MCS) [Hz]',
+                 'IBI (custom) [s]', 'CV_IBI (custom)', 'BD (custom) [s]', 'CV_BD (custom)',
                  'NIBI (MCS) [s]', 'CV_NIBI (MCS)', 'NB_Rate (MCS) [Hz]', 'NBD (MCS) [s]', 'CV_NBD (MCS)',
                  'NIBI (custom) [s]', 'CV_NIBI (custom)', 'NBD (custom) [s]', 'CV_NBD (custom)',
                  'In-NB_Rate (MCS) [Hz]', 'Random_Spikes (MCS) [%]', 'Total_Burst_Time (MCS)', 'smbr (MCS)']

@@ -184,6 +184,31 @@ def _filter_bursts_by_activity(st, pop_bursts, n_std=5, bin_size_ms=500):
     return kept
 
 
+def electrode_bursts(st, gid, maxISIstart=100, maxISIb=250, minBdur=50, minIBI=500, minSburst=6):
+    """Run MI_bursts independently on each electrode's own spike train.
+
+    Shared by pop_burst_detection (to build its active-electrode-count
+    signal) and MEA_features.electrode_burst_features (the "(custom)"
+    per-electrode IBI/BD feature source).
+
+    Args:
+        st (array-like): population spike times (ms)
+        gid (array-like): electrode id for each spike in st
+    Returns:
+        dict: {electrode_id: list of (start_ms, end_ms) bursts}
+    """
+    gid_ids = np.unique(gid)
+    return {
+        u_id: MI_bursts(st[gid == u_id],
+                        maxISIstart=maxISIstart,
+                        maxISIb=maxISIb,
+                        minBdur=minBdur,
+                        minIBI=minIBI,
+                        minSburst=minSburst)
+        for u_id in gid_ids
+    }
+
+
 def pop_burst_detection(st, gid,
                 maxISIstart=100,
                 maxISIb=250,
@@ -208,18 +233,11 @@ def pop_burst_detection(st, gid,
     if len(st) == 0:
         return []
 
-    gid_ids = np.unique(gid)
     # +1 so the last spike time is a valid index
     n_bins = int(np.max(st)) + 1
     burst_vectors = np.ones(shape=(n_bins, 1))
-    for i, u_id in enumerate(gid_ids):
-        st_ = st[gid == u_id]
-        bursts = MI_bursts(st_,
-                maxISIstart=maxISIstart,
-                maxISIb=maxISIb,
-                minBdur=minBdur,
-                minIBI=minIBI,
-                minSburst=minSburst)
+    electrode_burst_map = electrode_bursts(st, gid, maxISIstart, maxISIb, minBdur, minIBI, minSburst)
+    for bursts in electrode_burst_map.values():
         for burst in bursts:
             start = max(0, int(burst[0]) - 5)
             end = min(n_bins, int(burst[1]) + 5)

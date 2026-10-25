@@ -75,7 +75,7 @@ def create_burst_qc_widget(df):
     _sampled = candidates.sample(n=min(PARAM_SAMPLE_SIZE, len(candidates)), random_state=None)
     _param_samples = list(zip(_sampled['file_path'], _sampled['well']))
 
-    _state = {'mode': 'QC Mode'}
+    _state = {'mode': 'QC Mode', 'xlim_key': None}
 
     # ------------------------------------------------------------------
     # Data helpers
@@ -169,8 +169,17 @@ def create_burst_qc_widget(df):
         value=0.10, min=0.01, max=1.0, step=0.01,
         description='Alpha:', continuous_update=False, readout_format='.2f',
         layout=widgets.Layout(width='320px'))
+    # Bounds (min/max) are reset to the full recording duration whenever the
+    # displayed file/well changes (see _plot); dragging it only changes the
+    # view window, not the burst-detection params, so it's safe to leave the
+    # value alone across param-tweak redraws of the same well.
+    xlim_slider = widgets.FloatRangeSlider(
+        value=[0, 1], min=0, max=1, step=1,
+        description='X range (s):', continuous_update=False, readout_format='.1f',
+        layout=widgets.Layout(width='500px'))
     show_native_cb = widgets.Checkbox(value=False, description='Show native nbursts')
     show_mi_cb = widgets.Checkbox(value=True, description='Show pop bursts')
+    show_channel_bursts_cb = widgets.Checkbox(value=False, description='Show channel bursts')
     default_btn = widgets.Button(description='Defaults')
     auto_isi_btn = widgets.Button(description='Auto ISI', button_style='warning')
 
@@ -180,7 +189,8 @@ def create_burst_qc_widget(df):
         widgets.HBox([onset_threshold_slider, min_active_electrodes_slider]),
         widgets.HBox([mad_multiplier_slider]),
         widgets.HBox([bin_slider, alpha_slider]),
-        widgets.HBox([show_native_cb, show_mi_cb, default_btn, auto_isi_btn]),
+        widgets.HBox([xlim_slider]),
+        widgets.HBox([show_native_cb, show_mi_cb, show_channel_bursts_cb, default_btn, auto_isi_btn]),
     ])
 
     # ------------------------------------------------------------------
@@ -206,6 +216,7 @@ def create_burst_qc_widget(df):
         """Plot into the current output context (call inside `with output:`)."""
         spikes, bursts, nbursts = load_ephys_by_path(file_path)
         spikes_well = spikes[spikes['Well Label'] == well_name]
+        bursts_well = bursts[bursts['Well Label'] == well_name]
         nbursts_well = nbursts[nbursts['Well Label'] == well_name]
 
         ax.clear()
@@ -221,8 +232,27 @@ def create_burst_qc_widget(df):
             return
 
         st_p = np.squeeze(na(spikes_well.filter(items=['Timestamp [µs]'])) * 1e-6)
-        gid_p = np.squeeze(na(spikes_well.filter(items=['Channel ID'])))
-        gid_p = gid_to_numbers(gid_p)
+        gid_p_raw = np.squeeze(na(spikes_well.filter(items=['Channel ID'])))
+        gid_p = gid_to_numbers(gid_p_raw)
+
+        duration = float(np.max(st_p)) if np.size(st_p) else 1.0
+        xlim_key = (file_path, well_name)
+        if _state['xlim_key'] != xlim_key:
+            _state['xlim_key'] = xlim_key
+            # Detach the observer while updating: setting .value below would
+            # otherwise synchronously re-enter redraw() (and this same
+            # _plot call) before we're done. Widen bounds before narrowing
+            # so the slider is never asked to hold a value outside its own
+            # [min, max] mid-update.
+            xlim_slider.unobserve(redraw, names='value')
+            try:
+                xlim_slider.min = min(xlim_slider.min, 0)
+                xlim_slider.max = max(xlim_slider.max, duration)
+                xlim_slider.value = (0, duration)
+                xlim_slider.min = 0
+                xlim_slider.max = duration
+            finally:
+                xlim_slider.observe(redraw, names='value')
 
         if len(nbursts_well) > 0:
             nb_start = np.squeeze(
@@ -249,9 +279,21 @@ def create_burst_qc_widget(df):
         if show_mi_cb.value:
             for b in mi_b_times:
                 ax.axvspan(b[0], b[1], color='r', alpha=0.2)
+        if show_channel_bursts_cb.value and len(bursts_well) > 0:
+            # Same channel -> y-position mapping as the raster (gid_to_numbers
+            # sorts unique channel ids ascending and numbers them 0..n-1), so
+            # a burst lands on the same row as that channel's spike ticks.
+            chan_to_y = {c: i for i, c in enumerate(np.unique(gid_p_raw))}
+            b_start = na(bursts_well['Start timestamp [µs]']) * 1e-6
+            b_end = b_start + na(bursts_well['Duration [µs]']) * 1e-6
+            b_y = bursts_well['Channel ID'].map(chan_to_y).to_numpy(dtype=float)
+            valid = ~np.isnan(b_y)
+            ax.hlines(b_y[valid], b_start[valid], b_end[valid],
+                      color='red', alpha=0.5, linewidth=4)
 
         ax.set_ylabel("Channel")
         ax.set_title(f"{base_title} | MI bursts: {len(mi_b_times)}", fontsize=9)
+        ax.set_xlim(xlim_slider.value)
         fig.tight_layout()
         display(fig)
 
@@ -476,8 +518,8 @@ def create_burst_qc_widget(df):
               minIBI_slider, minSburst_slider,
               onset_threshold_slider, min_active_electrodes_slider,
               mad_multiplier_slider,
-              bin_slider, alpha_slider,
-              show_native_cb, show_mi_cb]:
+              bin_slider, alpha_slider, xlim_slider,
+              show_native_cb, show_mi_cb, show_channel_bursts_cb]:
         w.observe(redraw, names='value')
 
     ui = widgets.VBox([mode_toggle, panel, output])
