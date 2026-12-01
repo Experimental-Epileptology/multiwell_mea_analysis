@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Plate Viewer — MEA activity</title>
+<style>
+:root{font-family:Inter,system-ui,sans-serif;color:#223547;background:#f3f5f7;font-size:14px}
+*{box-sizing:border-box} body{margin:0}
+header{padding:24px 4%;background:#18394a;color:white;display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+h1{margin:0;font-size:25px;letter-spacing:-1px}
+header p{margin:5px 0;color:#c5d9df}
+main{max-width:1600px;margin:auto;padding:25px}
+.card{background:white;border:1px solid #dde4e9;border-radius:12px;padding:22px;margin-bottom:20px}
+.controls{display:flex;flex-wrap:wrap;gap:16px;align-items:end}
+.file{font:inherit;border:1px solid #c9d4db;background:white;border-radius:7px;padding:10px 14px;cursor:pointer;color:#223547;display:inline-block}
+.file:hover{background:#eaf1f5}
+.file input{display:none}
+label{display:block;font-weight:600;font-size:12px}
+input[type=number]{font:inherit;color:inherit;border:1px solid #ccd6dd;border-radius:5px;padding:9px;background:white;width:110px;margin-top:6px}
+.muted{color:#637582;font-size:13px;line-height:1.6}
+#status{font-size:13px;color:#223547;min-height:1.2em}
+.notice.error{padding:12px 15px;border-radius:7px;background:#fff0ec;color:#963b25;margin-top:12px}
+.gridwrap{overflow:auto;margin-bottom:28px}
+.grid{display:grid;grid-template-columns:repeat(6,minmax(230px,1fr));gap:10px;min-width:1460px}
+.section-title{margin:0 0 12px;font-weight:700;color:#18394a;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
+.panel{background:white;border:1px solid #dde4e9;border-radius:8px;padding:6px}
+.ptitle{font-size:12px;font-weight:600;color:#637582;text-align:center;margin-bottom:2px}
+.pcanvas{display:block;width:100%;height:150px}
+footer{padding:5px 0 25px;color:#637582;font-size:13px}
+@media(max-width:750px){header{flex-direction:column;align-items:start}main{padding:14px}.card{padding:15px}}
+</style>
+<header><div><h1>Plate Viewer</h1><p>Raster &amp; firing rate for a whole recording, well by well. Load two recordings to compare them side by side.</p></div></header>
+<main>
+<section class="card">
+<p class="section-title">Plate 1</p>
+<div class="controls">
+<label class="file">Open recording&hellip;<input type="file" id="file1" accept=".csv"></label>
+<label>Bin width (s)<input type="number" id="binWidth1" value="0.05" min="0.005" step="0.005"></label>
+<label>Max FR (Hz)<input type="number" id="maxFr1" placeholder="none" min="0" step="1"></label>
+</div>
+<p class="muted">Select a <code>*_spikes.csv</code> file exported from the MCS recording &mdash; the same file <code>multiwell_mea_analysis.MEA_features.read_ephys</code> reads. Parsing happens entirely in your browser; nothing is uploaded anywhere. Leave &ldquo;Max FR&rdquo; blank to plot every channel, or set it to drop channels firing above that rate from the raster, rate curve, and rate normalisation.</p>
+<p id="status1" class="muted"></p>
+<p id="error1" class="notice error" hidden></p>
+</section>
+<div class="gridwrap"><div class="grid" id="grid1"></div></div>
+
+<section class="card">
+<p class="section-title">Plate 2</p>
+<div class="controls">
+<label class="file">Open recording&hellip;<input type="file" id="file2" accept=".csv"></label>
+<label>Bin width (s)<input type="number" id="binWidth2" value="0.05" min="0.005" step="0.005"></label>
+<label>Max FR (Hz)<input type="number" id="maxFr2" placeholder="none" min="0" step="1"></label>
+</div>
+<p id="status2" class="muted"></p>
+<p id="error2" class="notice error" hidden></p>
+</section>
+<div class="gridwrap"><div class="grid" id="grid2"></div></div>
+</main>
+<footer>Part of multiwell_mea_analysis &mdash; mirrors <code>plotting.plot_plate_raster</code>.</footer>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const PLATE_ROWS=['A','B','C','D'],PLATE_COLS=[1,2,3,4,5,6];
+const ALL_WELLS=PLATE_ROWS.flatMap(r=>PLATE_COLS.map(c=>r+c));
+
+// MCS spike exports quote string-ish columns ("A1", "21", ...) but not the
+// numeric Timestamp/amplitude columns, and are UTF-8-BOM-prefixed - a plain
+// split(',') mangles both, so this is a minimal RFC4180-ish line parser.
+function splitCSVLine(line){
+  const fields=[];let field='',quoted=false;
+  for(let i=0;i<line.length;i++){
+    const c=line[i];
+    if(c==='"'){
+      if(quoted&&line[i+1]==='"'){field+='"';i++;}
+      else quoted=!quoted;
+    }else if(c===','&&!quoted){
+      fields.push(field);field='';
+    }else{
+      field+=c;
+    }
+  }
+  fields.push(field);
+  return fields;
+}
+
+function parseSpikesCSV(text){
+  if(text.charCodeAt(0)===0xFEFF)text=text.slice(1);
+  const lines=text.split('\n');
+  let i=0;while(i<lines.length&&lines[i].trim()==='')i++;
+  if(i>=lines.length)throw new Error('Empty file.');
+  const header=splitCSVLine(lines[i].replace(/\r$/,''));
+  const wellIdx=header.indexOf('Well Label');
+  const chanIdx=header.indexOf('Channel ID');
+  const tsIdx=header.indexOf('Timestamp [µs]');
+  if(wellIdx<0||chanIdx<0||tsIdx<0)
+    throw new Error('Missing Well Label / Channel ID / Timestamp [µs] columns - is this a *_spikes.csv export?');
+  const need=Math.max(wellIdx,chanIdx,tsIdx);
+  const wells=new Map();
+  for(i=i+1;i<lines.length;i++){
+    const line=lines[i].replace(/\r$/,'');
+    if(!line)continue;
+    const cols=splitCSVLine(line);
+    if(cols.length<=need)continue;
+    const well=cols[wellIdx],chan=cols[chanIdx],t=Number(cols[tsIdx])*1e-6;
+    if(!well||!Number.isFinite(t))continue;
+    let w=wells.get(well);if(!w){w=new Map();wells.set(well,w);}
+    let arr=w.get(chan);if(!arr){arr=[];w.set(chan,arr);}
+    arr.push(t);
+  }
+  if(!wells.size)throw new Error('No spike rows found in this file.');
+  return wells;
+}
+
+function wellChannelOrder(channelMap){
+  const keys=[...channelMap.keys()];
+  const numeric=keys.every(k=>k!==''&&Number.isFinite(Number(k)));
+  return numeric?keys.sort((a,b)=>Number(a)-Number(b)):keys.sort();
+}
+
+// Pure per-well layout: same raster + per-channel-rate pairing as the
+// Python example notebook's single-well plot / plotting.plot_plate_raster.
+// maxFr (optional): channels whose own firing rate (spike count / the
+// well's full, unfiltered duration) exceeds this are dropped from `order`
+// entirely, so they're excluded from both the raster and the rate curve
+// and don't count toward its per-channel normalisation - mirrors the
+// max_fr filtering in plotting.plot_plate_raster / MEA_features.spike_features.
+function wellPanelData(channelMap,binWidth,maxFr){
+  let order=wellChannelOrder(channelMap);
+
+  if(maxFr!=null&&isFinite(maxFr)){
+    let fullDuration=0;
+    for(const times of channelMap.values())for(const t of times)if(t>fullDuration)fullDuration=t;
+    if(fullDuration>0)order=order.filter(chan=>(channelMap.get(chan).length/fullDuration)<=maxFr);
+  }
+
+  const n=order.length;
+  let duration=0;
+  for(const chan of order)for(const t of channelMap.get(chan))if(t>duration)duration=t;
+  if(duration<=0)duration=1;
+  const nBins=Math.max(1,Math.ceil(duration/binWidth));
+  const counts=new Float64Array(nBins);
+  for(const chan of order)for(const t of channelMap.get(chan)){
+    let b=Math.floor(t/binWidth);if(b>=nBins)b=nBins-1;if(b<0)b=0;counts[b]++;
+  }
+  const rate=new Float64Array(nBins);
+  let maxRate=0;
+  for(let i=0;i<nBins;i++){rate[i]=counts[i]/binWidth/(n||1);if(rate[i]>maxRate)maxRate=rate[i];}
+  return {order,n,duration,nBins,rate,maxRate:maxRate||1};
+}
+
+function setupCanvas(canvas){
+  const dpr=window.devicePixelRatio||1;
+  const cssW=canvas.clientWidth,cssH=canvas.clientHeight;
+  canvas.width=Math.max(1,Math.round(cssW*dpr));
+  canvas.height=Math.max(1,Math.round(cssH*dpr));
+  const ctx=canvas.getContext('2d');
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,cssW,cssH);
+  canvas._cssW=cssW;canvas._cssH=cssH;
+  return ctx;
+}
+
+function drawEmptyPanel(canvas,message){
+  const ctx=setupCanvas(canvas);
+  ctx.fillStyle='#9aa7ae';ctx.font='11px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(message||'No spikes',canvas._cssW/2,canvas._cssH/2);
+}
+
+function drawWellPanel(canvas,channelMap,panel){
+  const ctx=setupCanvas(canvas);
+  const w=canvas._cssW,h=canvas._cssH;
+  const {order,n,duration,nBins,rate,maxRate}=panel;
+
+  const rasterH=h*0.68,rateH=h*0.24,rasterTop=2,rateTop=rasterTop+rasterH+h*0.06;
+  const rowH=rasterH/n;
+
+  ctx.strokeStyle='#2b2b2b';ctx.globalAlpha=0.45;ctx.lineWidth=1;
+  order.forEach((chan,idx)=>{
+    const y0=rasterTop+(n-1-idx)*rowH+rowH*0.15;
+    const y1=y0+rowH*0.7;
+    ctx.beginPath();
+    for(const t of channelMap.get(chan)){
+      const x=(t/duration)*w;
+      ctx.moveTo(x,y0);ctx.lineTo(x,y1);
+    }
+    ctx.stroke();
+  });
+  ctx.globalAlpha=1;
+
+  ctx.beginPath();ctx.moveTo(0,rateTop+rateH);
+  for(let i=0;i<nBins;i++){
+    const x=((i+1)/nBins)*w,y=rateTop+rateH-(rate[i]/maxRate)*rateH;
+    ctx.lineTo(x,y);
+  }
+  ctx.lineTo(w,rateTop+rateH);ctx.closePath();
+  ctx.fillStyle='rgba(0,0,0,.22)';ctx.fill();
+
+  ctx.strokeStyle='#000';ctx.lineWidth=0.8;
+  ctx.beginPath();
+  for(let i=0;i<nBins;i++){
+    const x=((i+1)/nBins)*w,y=rateTop+rateH-(rate[i]/maxRate)*rateH;
+    if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+  }
+  ctx.stroke();
+}
+
+// Each plate row (file input, bin-width control, status/error, grid) is
+// fully independent, so two recordings can be loaded and compared at once.
+function initPlateRow(idx){
+  const fileInput=$('file'+idx),binInput=$('binWidth'+idx),maxFrInput=$('maxFr'+idx);
+  const statusEl=$('status'+idx),errorEl=$('error'+idx),grid=$('grid'+idx);
+  let lastWells=null;
+
+  function render(filename,wells){
+    lastWells=wells;
+    const present=ALL_WELLS.filter(w=>wells.has(w));
+    statusEl.textContent=filename+' — '+present.length+' / 24 wells with spikes';
+    grid.replaceChildren();
+    const binWidth=Number(binInput.value)||0.05;
+    const maxFrRaw=maxFrInput.value.trim();
+    const maxFr=maxFrRaw===''?null:Number(maxFrRaw);
+    const cells=ALL_WELLS.map(well=>{
+      const cell=document.createElement('div');cell.className='panel';
+      const title=document.createElement('div');title.className='ptitle';title.textContent=well;cell.append(title);
+      const canvas=document.createElement('canvas');canvas.className='pcanvas';cell.append(canvas);
+      grid.append(cell);
+      return [well,canvas];
+    });
+    for(const [well,canvas] of cells){
+      const channelMap=wells.get(well);
+      if(!channelMap){drawEmptyPanel(canvas);continue;}
+      const panel=wellPanelData(channelMap,binWidth,maxFr);
+      if(panel.n===0)drawEmptyPanel(canvas,'No channels ≤'+maxFr+' Hz');
+      else drawWellPanel(canvas,channelMap,panel);
+    }
+  }
+
+  fileInput.addEventListener('change',async e=>{
+    const f=e.target.files[0];if(!f)return;
+    errorEl.hidden=true;errorEl.textContent='';
+    statusEl.textContent='Reading '+f.name+'…';
+    grid.replaceChildren();
+    try{
+      const text=await f.text();
+      const wells=parseSpikesCSV(text);
+      render(f.name,wells);
+    }catch(err){
+      statusEl.textContent='';
+      errorEl.textContent=err.message;
+      errorEl.hidden=false;
+    }
+  });
+
+  binInput.addEventListener('change',()=>{
+    if(lastWells)render(fileInput.files[0]?.name||'recording',lastWells);
+  });
+
+  maxFrInput.addEventListener('change',()=>{
+    if(lastWells)render(fileInput.files[0]?.name||'recording',lastWells);
+  });
+}
+
+initPlateRow(1);
+initPlateRow(2);
+</script></html>

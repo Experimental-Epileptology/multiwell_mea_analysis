@@ -15,7 +15,7 @@ def gid_to_numbers(gid):
     return inverse
 
 
-def spike_features(st, gid, T):
+def spike_features(st, gid, T, max_fr=100.0):
     """
     Calculate basic spike train features.
 
@@ -26,6 +26,11 @@ def spike_features(st, gid, T):
         Array of neuron (channel) IDs corresponding to each spike time.
     - T: float
         Total recording duration (same unit as st).
+    - max_fr: float
+        Channels with a firing rate above this (spikes per unit time) are
+        excluded from the mean firing rate - in practice these are usually
+        noise/artifact channels rather than real units. Does not affect
+        mean_isi, cv_isi, or the returned per-channel spike counts.
 
     Returns:
     - mean_isi: float
@@ -33,12 +38,14 @@ def spike_features(st, gid, T):
     - cv_isi: float
         Mean coefficient of variation (CV) of ISI across channels.
     - fr: float
-        Mean firing rate per channel (spikes per unit time per channel).
+        Mean firing rate per channel (spikes per unit time per channel),
+        averaged only over channels at or below max_fr.
     """
     unique_gids = np.unique(gid)
     misis = []
     cv_isis = []
     spike_counts_ch = []
+    valid_spike_counts = []
 
     for unit_id in unique_gids:
         channel_spike_times = st[gid == unit_id]
@@ -47,11 +54,14 @@ def spike_features(st, gid, T):
             misi = np.mean(channel_isi)
             misis.append(misi)
             cv_isis.append(np.std(channel_isi) / misi)
-        spike_counts_ch.append(len(channel_spike_times))
+        n_spikes_ch = len(channel_spike_times)
+        spike_counts_ch.append(n_spikes_ch)
+        if (n_spikes_ch / T) <= max_fr:
+            valid_spike_counts.append(n_spikes_ch)
 
     mean_isi = np.mean(misis)
     cv_isi = np.mean(cv_isis)
-    fr = (len(st) / T) / len(unique_gids)
+    fr = (np.sum(valid_spike_counts) / T) / len(valid_spike_counts) if valid_spike_counts else np.nan
 
     return mean_isi, cv_isi, fr, spike_counts_ch
 
@@ -236,6 +246,11 @@ def read_ephys(path, wells=None, cache_dir=None):
     split_file = path.split('_')
     split_file[-1] = 'networkbursts.csv'
     netburst_file = '_'.join(split_file)
+    if not os.path.exists(netburst_file):
+        # Some MCS exports spell it "network_bursts" - fall back to that.
+        alt = '_'.join(split_file[:-1] + ['network', 'bursts.csv'])
+        if os.path.exists(alt):
+            netburst_file = alt
     split_file[-1] = 'spikes.csv'
     spike_file = '_'.join(split_file)
     split_file[-1] = 'bursts.csv'

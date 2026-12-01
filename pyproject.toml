@@ -17,5 +17,11 @@ dependencies = [
     "ipython",
 ]
 
+[project.optional-dependencies]
+gui = ["PyQt6"]
+
+[project.scripts]
+mea-plate-viewer = "multiwell_mea_analysis.plate_viewer_app:main"
+
 [tool.setuptools]
 packages = ["multiwell_mea_analysis"]

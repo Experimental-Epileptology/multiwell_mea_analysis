@@ -13,6 +13,11 @@ electrophysiology projects so improvements and bug fixes land everywhere at once
   pipeline used to build conditions tables.
 - `burst_qc_widget.py` — interactive Jupyter widget for tuning burst-detection
   parameters well by well and accepting/rejecting wells.
+- `plotting.py` — plate-wide raster + firing-rate plotting (`plot_plate_raster`).
+- `plate_viewer_app.py` — standalone PyQt6 desktop app: pick a recording file,
+  see its whole-plate raster/activity. Needs the `gui` extra (see below); run
+  with `python -m multiwell_mea_analysis.plate_viewer_app` or, once installed,
+  the `mea-plate-viewer` command.
 
 ## Installation
 
@@ -20,6 +25,12 @@ In the conda env for a given project:
 
 ```bash
 pip install -e /path/to/MEA-analysis-base
+```
+
+To also use `plate_viewer_app.py`, install the `gui` extra (pulls in PyQt6):
+
+```bash
+pip install -e "/path/to/MEA-analysis-base[gui]"
 ```
 
 This is an editable install: changes made to this repo take effect immediately
